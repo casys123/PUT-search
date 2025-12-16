@@ -95,7 +95,6 @@ def finnhub_dividends(symbol: str, key: str, date_from: str, date_to: str) -> Li
 
 def headline_sentiment_score(headline: str) -> float:
     h = (headline or "").lower()
-
     pos = [
         "beats", "beat", "strong", "upgrade", "upgraded", "surge", "soar", "record",
         "bullish", "profit", "growth", "raises", "raise", "guidance up", "buy rating",
@@ -106,7 +105,6 @@ def headline_sentiment_score(headline: str) -> float:
         "bearish", "loss", "cuts", "cut", "guidance down", "sell rating",
         "lawsuit", "probe", "fraud", "recall", "warning"
     ]
-
     score = 0.0
     for w in pos:
         if w in h:
@@ -132,7 +130,6 @@ def finnhub_news_sentiment(symbol: str, key: str, lookback_days: int = 7) -> Tup
         return (0.0, len(items))
     return (float(np.mean(scores)), len(items))
 
-
 def has_earnings_in_window(symbol: str, yfin_dates: List[dt.date], finnhub_key: str,
                           start: dt.date, end: dt.date, always_crosscheck: bool) -> bool:
     # yfinance first
@@ -142,7 +139,7 @@ def has_earnings_in_window(symbol: str, yfin_dates: List[dt.date], finnhub_key: 
         if not always_crosscheck:
             return False
 
-    # Finnhub fallback / cross-check
+    # Finnhub fallback/cross-check
     if not finnhub_key:
         return False
 
@@ -158,7 +155,6 @@ def has_earnings_in_window(symbol: str, yfin_dates: List[dt.date], finnhub_key: 
         pass
 
     return False
-
 
 def has_ex_dividend_in_window(symbol: str, finnhub_key: str, start: dt.date, end: dt.date) -> bool:
     if not finnhub_key:
@@ -189,7 +185,6 @@ PRESETS: Dict[str, List[str]] = {
     "Consumer": ["COST", "WMT", "HD", "LOW", "MCD", "XLY", "XLP"],
     "Industrials": ["CAT", "DE", "GE", "BA", "HON", "XLI"],
 }
-
 DIVIDEND_HEAVY_HINT = set(["XLF", "XLE", "XLP", "XLV", "XLI", "XLB", "XLRE", "DIA", "SPY", "VYM", "SCHD"])
 
 
@@ -203,11 +198,6 @@ def yf_close_series(ticker: str) -> pd.Series:
     if hist is None or hist.empty:
         return pd.Series(dtype=float)
     return hist["Close"].dropna()
-
-@st.cache_data(ttl=900, show_spinner=False)
-def yf_last_regular_close(ticker: str) -> float:
-    s = yf_close_series(ticker)
-    return float(s.iloc[-1]) if not s.empty else np.nan
 
 @st.cache_data(ttl=900, show_spinner=False)
 def yf_earnings_dates(ticker: str) -> List[dt.date]:
@@ -232,7 +222,7 @@ def yf_expirations(ticker: str) -> List[str]:
         return []
 
 @st.cache_data(ttl=900, show_spinner=False)
-def yf_option_chain(ticker: str, exp_str: str) -> pd.DataFrame:
+def yf_option_chain_puts(ticker: str, exp_str: str) -> pd.DataFrame:
     t = yf.Ticker(ticker)
     ch = t.option_chain(exp_str)
     return ch.puts.copy()
@@ -248,12 +238,10 @@ def chain_iv_proxy_stats(puts: pd.DataFrame, price: float) -> Tuple[float, float
     """
     if puts is None or puts.empty or not np.isfinite(price) or price <= 0:
         return (np.nan, np.nan, np.nan)
-    if "impliedVolatility" not in puts.columns:
+    if "iv" not in puts.columns:
         return (np.nan, np.nan, np.nan)
 
     p = puts.copy()
-    p["strike"] = p["strike"].astype(float)
-    p["iv"] = pd.to_numeric(p["impliedVolatility"], errors="coerce")
     p = p[np.isfinite(p["iv"]) & (p["iv"] > 0)]
     if p.empty:
         return (np.nan, np.nan, np.nan)
@@ -300,8 +288,6 @@ class SpreadCandidate:
     iv_pct_proxy: float
     iv_rank_proxy: float
 
-    earnings_in_window: bool
-    ex_div_in_window: bool
     news_score: float
     news_count: int
 
@@ -334,7 +320,7 @@ def scan_ticker(
     if close.empty:
         return out
 
-    close_rth = float(close.iloc[-1])  # RTH safety
+    close_rth = float(close.iloc[-1])  # RTH close safety
     if not (min_price <= close_rth <= max_price):
         return out
 
@@ -363,6 +349,7 @@ def scan_ticker(
 
         window_start, window_end = today, exp_date
 
+        # Earnings filter (yfinance + optional Finnhub backup)
         earnings_in_window = has_earnings_in_window(
             symbol=ticker,
             yfin_dates=yfin_earn,
@@ -371,35 +358,32 @@ def scan_ticker(
             end=window_end,
             always_crosscheck=always_crosscheck_earnings
         )
-
         if skip_earnings and earnings_in_window:
             continue
 
         # Ex-dividend filter
-        ex_div_in_window = False
-        apply_div_filter = exclude_ex_div_week and bool(finnhub_key)
-        if apply_div_filter:
-            if dividend_heavy_mode:
-                # Only check if ticker is in a dividend-heavy hint list (fast)
-                if ticker.upper() in DIVIDEND_HEAVY_HINT:
-                    ex_div_in_window = has_ex_dividend_in_window(ticker, finnhub_key, window_start, window_end)
+        if exclude_ex_div_week:
+            if not finnhub_key:
+                # can't apply without key
+                pass
             else:
-                # Check every ticker (more accurate but slower)
-                ex_div_in_window = has_ex_dividend_in_window(ticker, finnhub_key, window_start, window_end)
-
-            if ex_div_in_window:
-                continue
+                do_check = True
+                if dividend_heavy_mode and (ticker.upper() not in DIVIDEND_HEAVY_HINT):
+                    do_check = False
+                if do_check and has_ex_dividend_in_window(ticker, finnhub_key, window_start, window_end):
+                    continue
 
         # Pull puts chain
         try:
-            puts = yf_option_chain(ticker, exp_str)
+            puts = yf_option_chain_puts(ticker, exp_str)
         except Exception:
             continue
         if puts is None or puts.empty:
             continue
 
+        # Build enriched chain
         puts = puts.copy()
-        puts["strike"] = puts["strike"].astype(float)
+        puts["strike"] = pd.to_numeric(puts["strike"], errors="coerce")
         puts["mid"] = [
             mid_price(b, a, l)
             for b, a, l in zip(
@@ -412,34 +396,40 @@ def scan_ticker(
         puts["vol"] = pd.to_numeric(puts.get("volume", np.nan), errors="coerce")
         puts["iv"] = pd.to_numeric(puts.get("impliedVolatility", np.nan), errors="coerce")
 
-        puts_liq = puts[np.isfinite(puts["mid"]) & (puts["mid"] > 0) & np.isfinite(puts["strike"])].copy()
-
-        # Default PCS: OTM short puts (strike <= close)
-        if not include_itm_short:
-            puts_liq = puts_liq[puts_liq["strike"] <= close_rth]
-
-        # Liquidity filter on short leg
-        puts_liq = puts_liq[
-            (puts_liq["oi"].fillna(0) >= min_oi) &
-            (puts_liq["vol"].fillna(0) >= min_vol)
-        ]
-        if puts_liq.empty:
+        # ANY-leg eligible: must have strike + mid
+        puts_any = puts[np.isfinite(puts["strike"]) & np.isfinite(puts["mid"]) & (puts["mid"] > 0)].copy()
+        if puts_any.empty:
             continue
 
-        atm_iv, iv_pct_proxy, iv_rank_proxy = chain_iv_proxy_stats(puts, close_rth)
+        # SHORT-leg candidates: apply liquidity filters ONLY here
+        short_legs = puts_any.copy()
+        if not include_itm_short:
+            short_legs = short_legs[short_legs["strike"] <= close_rth]
 
-        strike_set = set(puts_liq["strike"].unique())
+        short_legs = short_legs[
+            (short_legs["oi"].fillna(0) >= min_oi) &
+            (short_legs["vol"].fillna(0) >= min_vol)
+        ]
+        if short_legs.empty:
+            continue
+
+        # IV proxies use full chain (puts_any)
+        atm_iv, iv_pct_proxy, iv_rank_proxy = chain_iv_proxy_stats(puts_any, close_rth)
+
+        # Long leg lookup from puts_any (NOT liquidity-filtered)
+        long_lookup = puts_any.set_index("strike")
+        short_strikes = sorted(short_legs["strike"].unique())
 
         T = max(dte / 365.0, 1e-6)
 
         for w in widths:
-            for short_strike in sorted(strike_set):
+            for short_strike in short_strikes:
                 long_strike = float(short_strike - w)
-                if long_strike not in strike_set:
+                if long_strike not in long_lookup.index:
                     continue
 
-                short_row = puts_liq[puts_liq["strike"] == short_strike].iloc[0]
-                long_row = puts_liq[puts_liq["strike"] == long_strike].iloc[0]
+                short_row = short_legs[short_legs["strike"] == short_strike].iloc[0]
+                long_row = long_lookup.loc[long_strike]
 
                 short_mid = float(short_row["mid"])
                 long_mid = float(long_row["mid"])
@@ -455,6 +445,7 @@ def scan_ticker(
                 if roc < min_roc:
                     continue
 
+                # POP model with short IV fallback to ATM IV
                 short_iv = safe_float(short_row.get("iv", np.nan))
                 iv_for_pop = short_iv if (np.isfinite(short_iv) and short_iv > 0) else atm_iv
                 pop = pop_short_put_otm_log_normal(close_rth, short_strike, iv_for_pop, T, r=risk_free_rate)
@@ -463,9 +454,9 @@ def scan_ticker(
 
                 breakeven = short_strike - credit
 
-                # Liquidity score (simple)
                 short_oi = safe_float(short_row.get("oi", 0), 0)
                 short_vol = safe_float(short_row.get("vol", 0), 0)
+
                 bid = safe_float(short_row.get("bid", np.nan))
                 ask = safe_float(short_row.get("ask", np.nan))
                 spread = (ask - bid) if (np.isfinite(bid) and np.isfinite(ask)) else np.nan
@@ -493,8 +484,6 @@ def scan_ticker(
                         atm_iv=float(atm_iv) if np.isfinite(atm_iv) else np.nan,
                         iv_pct_proxy=float(iv_pct_proxy) if np.isfinite(iv_pct_proxy) else np.nan,
                         iv_rank_proxy=float(iv_rank_proxy) if np.isfinite(iv_rank_proxy) else np.nan,
-                        earnings_in_window=bool(earnings_in_window),
-                        ex_div_in_window=bool(ex_div_in_window),
                         news_score=float(news_score),
                         news_count=int(news_count),
                     )
@@ -526,7 +515,7 @@ def candidates_to_df(cands: List[SpreadCandidate], acct_size: float) -> pd.DataF
             "ATM IV": round(c.atm_iv, 3) if np.isfinite(c.atm_iv) else np.nan,
             "IV Pctl (proxy)": round(100.0 * c.iv_pct_proxy, 1) if np.isfinite(c.iv_pct_proxy) else np.nan,
             "IV Rank (proxy)": round(100.0 * c.iv_rank_proxy, 1) if np.isfinite(c.iv_rank_proxy) else np.nan,
-            "NewsScore (lookback)": round(c.news_score, 2),
+            "NewsScore": round(c.news_score, 2),
             "NewsCount": c.news_count,
             "LiquidityScore": round(c.liquidity_score, 2),
             "Max Contracts ($Acct)": contracts_max,
@@ -536,13 +525,12 @@ def candidates_to_df(cands: List[SpreadCandidate], acct_size: float) -> pd.DataF
     if df.empty:
         return df
 
-    # Ranking score: ROC + POP + IV environment + liquidity + small news bias
     df["Score"] = (
         df["ROC%"].fillna(0) * 0.42 +
         df["POP% (IV model)"].fillna(0) * 0.33 +
         df["IV Rank (proxy)"].fillna(0) * 0.12 +
         df["LiquidityScore"].fillna(0) * 4.0 * 0.10 +
-        df["NewsScore (lookback)"].fillna(0) * 2.0 * 0.03
+        df["NewsScore"].fillna(0) * 2.0 * 0.03
     )
 
     return df.sort_values(
@@ -556,15 +544,15 @@ def candidates_to_df(cands: List[SpreadCandidate], acct_size: float) -> pd.DataF
 # =========================================================
 st.set_page_config(page_title="Put Credit Spread Scanner", layout="wide")
 st.title("Put Credit Spread Scanner (Weekly + Bi-Weekly)")
-st.caption("Free scanner using yfinance options + optional Finnhub (news/earnings/dividends). Uses RTH close + IV-based POP model.")
+st.caption("yfinance options + optional Finnhub (news/earnings/dividends). Uses RTH close + IV-based POP. Liquidity filtering is applied to SHORT leg only.")
 
 finnhub_key = st.secrets.get("FINNHUB_API_KEY", "")
 
 with st.sidebar:
     st.header("Watchlist")
-
     preset_names = ["(none)"] + list(PRESETS.keys())
     chosen = st.multiselect("Presets", preset_names, default=["Index ETFs (liquid)"])
+
     preset_tickers = []
     for p in chosen:
         preset_tickers += PRESETS.get(p, [])
@@ -580,21 +568,22 @@ with st.sidebar:
     st.divider()
     st.header("Scan Settings")
     acct_size = st.number_input("Account size ($)", 500, 250000, 4000, 100)
-
     dte_min, dte_max = st.slider("DTE range", 3, 45, (7, 14), 1)
     widths = st.multiselect("Spread widths ($)", [0.5, 1, 2, 3, 5, 10], default=[1, 2, 3])
 
-    min_credit = st.number_input("Min credit ($ per share)", 0.01, 10.0, 0.25, 0.05)
-    min_roc = st.number_input("Min ROC (credit / max loss)", 0.01, 5.0, 0.12, 0.01)
-    min_pop = st.slider("Min POP (IV model)", 0.40, 0.95, 0.60, 0.01)
+    # Defaults tuned to produce results
+    min_credit = st.number_input("Min credit ($ per share)", 0.01, 10.0, 0.15, 0.05)
+    min_roc = st.number_input("Min ROC (credit / max loss)", 0.01, 5.0, 0.08, 0.01)
+    min_pop = st.slider("Min POP (IV model)", 0.40, 0.95, 0.55, 0.01)
 
     st.divider()
     min_price, max_price = st.slider("Underlying close range", 0.5, 2000.0, (5.0, 800.0), 0.5)
-    max_rsi = st.slider("Max RSI", 30, 90, 65, 1)
+    max_rsi = st.slider("Max RSI", 30, 90, 70, 1)
 
     st.divider()
-    min_oi = st.number_input("Min OI (short leg)", 0, 50000, 200, 50)
-    min_vol = st.number_input("Min volume (short leg)", 0, 50000, 20, 5)
+    # IMPORTANT: volume often zero -> set low default
+    min_oi = st.number_input("Min OI (SHORT leg)", 0, 50000, 200, 50)
+    min_vol = st.number_input("Min Volume (SHORT leg)", 0, 50000, 0, 5)
     include_itm_short = st.checkbox("Allow ITM short puts", value=False)
 
     st.divider()
@@ -605,7 +594,7 @@ with st.sidebar:
     exclude_ex_div_week = st.checkbox("Exclude ex-dividend week (Finnhub)", value=True)
     dividend_heavy_mode = st.checkbox("Dividend-heavy mode (faster ex-div check only for ETFs/dividend hints)", value=True)
 
-    st.caption("Finnhub features require FINNHUB_API_KEY in .streamlit/secrets.toml")
+    st.caption("Finnhub filters require FINNHUB_API_KEY in Streamlit Secrets")
 
     st.divider()
     st.header("Model")
@@ -615,7 +604,7 @@ with st.sidebar:
     run_btn = st.button("Run Scan", type="primary")
 
 
-tabs = st.tabs(["Results", "Notes & Limits", "Ticker Inspector"])
+tabs = st.tabs(["Results", "Notes", "Quick Debug"])
 
 with tabs[0]:
     if run_btn:
@@ -623,10 +612,9 @@ with tabs[0]:
             st.warning("Add tickers via presets or custom list.")
             st.stop()
 
-        if exclude_ex_div_week or always_crosscheck_earnings:
-            if not finnhub_key:
-                st.warning("Finnhub key missing. Disable Finnhub filters (ex-div / cross-check) or add FINNHUB_API_KEY.")
-                st.stop()
+        if (exclude_ex_div_week or always_crosscheck_earnings) and not finnhub_key:
+            st.warning("Finnhub key missing. Disable Finnhub filters or add FINNHUB_API_KEY in Streamlit Secrets.")
+            st.stop()
 
         st.info(f"Scanning {len(tickers)} tickers…")
         prog = st.progress(0, text="Starting…")
@@ -666,63 +654,34 @@ with tabs[0]:
         df = candidates_to_df(all_cands, acct_size=float(acct_size))
 
         if df.empty:
-            st.warning("No candidates found. Try lowering min credit / OI / volume, or widening DTE.")
+            st.warning(
+                "No candidates found.\n\n"
+                "Try: Min Volume=0, Min Credit=0.10–0.15, widen DTE to 7–21, or lower Min POP to 0.50."
+            )
         else:
             st.subheader("Top candidates")
             st.dataframe(df.head(300), use_container_width=True, height=580)
-
-            csv = df.to_csv(index=False).encode("utf-8")
-            st.download_button("Download CSV", csv, file_name="pcs_scan.csv", mime="text/csv")
+            st.download_button("Download CSV", df.to_csv(index=False).encode("utf-8"), "pcs_scan.csv", "text/csv")
 
 with tabs[1]:
-    st.subheader("Notes & Limits (important)")
     st.markdown(
         """
-- **RTH safety:** Uses **last daily close** (regular session) for strike comparisons.
-- **POP model:** Uses IV + strike distance: POP ≈ P(ST > Kshort). This is an approximation.
-- **IV Rank / Percentile:** True IV Rank needs **historical IV**. Here it’s a **chain-based proxy**.
-- **Earnings filter:** Uses yfinance earnings dates; Finnhub is used as backup/cross-check (if enabled).
-- **Ex-div filter:** Finnhub dividend endpoint is used to skip trades when an ex-div date falls inside the window.
-- **Rate limits:** Finnhub free tier can be slow on big lists; use **Dividend-heavy mode** + disable “Always cross-check” unless needed.
+**Why you were getting zero results before:**  
+The old logic filtered **both legs** by OI/volume. Long legs often have low volume/OI → no strike pairs.
+
+**Now:** liquidity filters apply to the **short leg only**, which is the correct approach for PCS scanning.
+
+**Tip:** Option volume can be 0 early in the day. Keep **Min Volume = 0** or very low.
 """
     )
 
 with tabs[2]:
-    st.subheader("Ticker Inspector")
-    tk = st.text_input("Ticker", "AAPL").strip().upper()
-
-    if st.button("Inspect"):
-        close = yf_close_series(tk)
-        if close.empty:
-            st.warning("No yfinance price history found.")
-            st.stop()
-
-        st.write(f"Last close (RTH): **{close.iloc[-1]:.2f}**")
-        st.write(f"RSI(14): **{estimate_rsi(close,14):.1f}**")
-
-        ed = yf_earnings_dates(tk)
-        st.write("yfinance earnings dates:", ed[:10] if ed else "None")
-
-        exps = yf_expirations(tk)
-        st.write("Next expirations:", exps[:8] if exps else "None")
-
-        if finnhub_key:
-            start = today_date()
-            end = start + dt.timedelta(days=30)
-
-            try:
-                cal = finnhub_earnings_calendar(tk, finnhub_key, start.isoformat(), end.isoformat())
-                st.write("Finnhub earnings (next 30d):", [it.get("date") for it in cal[:10]] if cal else "None")
-            except Exception as e:
-                st.write(f"Finnhub earnings error: {e}")
-
-            try:
-                divs = finnhub_dividends(tk, finnhub_key, start.isoformat(), end.isoformat())
-                st.write("Finnhub dividends (next 30d):", [it.get("date") for it in divs[:10]] if divs else "None")
-            except Exception as e:
-                st.write(f"Finnhub dividends error: {e}")
-
-            score, cnt = finnhub_news_sentiment(tk, finnhub_key, lookback_days=7)
-            st.write(f"Finnhub news sentiment (simple): **{score:.2f}** from **{cnt}** articles (7d)")
-        else:
-            st.info("Add FINNHUB_API_KEY in secrets.toml to enable Finnhub inspector features.")
+    st.write("Quick check: use a single liquid ticker and loose filters.")
+    dbg = st.text_input("Debug ticker", "SPY").strip().upper()
+    if st.button("Run debug"):
+        s = yf_close_series(dbg)
+        st.write("Close series points:", len(s))
+        if not s.empty:
+            st.write("Last close:", float(s.iloc[-1]))
+        exps = yf_expirations(dbg)
+        st.write("Expirations found:", len(exps))
